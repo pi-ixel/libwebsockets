@@ -86,10 +86,8 @@ lws_openhitls_describe_cipher(struct lws *wsi)
 {
 #if (_LWS_ENABLED_LOGS & LLL_INFO)
 	const HITLS_Cipher *cipher;
-	const char *desc = "";
 	const char *name = "(NONE)";
 	const char *std_name = "(NONE)";
-	uint8_t desc_buf[160] = {0};
 	int32_t version = 0;
 
 	if (!wsi || !wsi->io->tls.ssl) {
@@ -109,15 +107,10 @@ lws_openhitls_describe_cipher(struct lws *wsi)
 	if (HITLS_CFG_GetCipherSuiteStdName(cipher)) {
 		std_name = (const char *)HITLS_CFG_GetCipherSuiteStdName(cipher);
 	}
-	if (HITLS_CFG_GetDescription(cipher, desc_buf,
-				     (int32_t)sizeof(desc_buf)) == HITLS_SUCCESS &&
-	    desc_buf[0]) {
-		desc = (const char *)desc_buf;
-	}
 	(void)HITLS_CFG_GetCipherVersion(cipher, &version);
 
-	lwsl_info("%s: %s: %s, %s, 0x%x, %s\n", __func__, lws_wsi_tag(wsi),
-		  name, std_name, (unsigned int)version, desc);
+	lwsl_info("%s: %s: %s, %s, 0x%x\n", __func__, lws_wsi_tag(wsi),
+		  name, std_name, (unsigned int)version);
 #endif
 	return 0;
 }

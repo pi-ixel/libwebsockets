@@ -47,7 +47,10 @@ lws_openhitls_verify_result_to_policy(int vr, const char **type,
 	case HITLS_X509_ERR_VFY_INVALID_CA:
 	case HITLS_X509_ERR_VFY_INTERCA_INVALID_BCONS:
 	case HITLS_X509_ERR_ISSUE_CERT_NOT_FOUND:
-	case HITLS_X509_ERR_ROOT_CERT_NOT_FOUND:
+	case HITLS_X509_ERR_VFY_SELF_SIGNED_CERT_IN_CHAIN:
+	case HITLS_X509_ERR_VFY_SELF_ISSUED_CERT_IN_CHAIN:
+	case HITLS_X509_ERR_VFY_ISSUE_CERT_NOT_FOUND_LOCALLY:
+	case HITLS_X509_ERR_VFY_UNABLE_TO_VERIFY_LEAF_SIGNATURE:
 		/*
 		 * openHiTLS raises these from the chain builder, ie, before
 		 * the verify callback's own LCCSCF_ALLOW_SELFSIGNED /
@@ -58,12 +61,10 @@ lws_openhitls_verify_result_to_policy(int vr, const char **type,
 		la = LCCSCF_ALLOW_SELFSIGNED | LCCSCF_ALLOW_INSECURE;
 		break;
 	case HITLS_X509_ERR_VFY_NOTBEFORE_IN_FUTURE:
-	case HITLS_X509_ERR_TIME_FUTURE:
 		lt = "tls=notyetvalid";
 		la = LCCSCF_ALLOW_EXPIRED;
 		break;
 	case HITLS_X509_ERR_VFY_NOTAFTER_EXPIRED:
-	case HITLS_X509_ERR_TIME_EXPIRED:
 		lt = "tls=expired";
 		la = LCCSCF_ALLOW_EXPIRED;
 		break;
@@ -300,6 +301,15 @@ static void lws_openhitls_collect_peer_kids(struct lws *wsi,
 	BslList *list;
 	BslListNode *node;
 
+	/*
+	 * The wsi may be having another try at the connection, eg, after a
+	 * redirect or on its next address... only the chain we are looking at
+	 * now counts, and not every cert has both KIDs to overwrite the last
+	 * attempt's.  Clear it before anything can return, so a chain we
+	 * can't get leaves nothing stale behind for JIT Trust to ask about
+	 */
+	memset(&wsi->io->tls.kid_chain, 0, sizeof(wsi->io->tls.kid_chain));
+
 	if (HITLS_X509_StoreCtxCtrl((HITLS_X509_StoreCtx *)store_ctx,
 				    HITLS_X509_STORECTX_GET_CERT_CHAIN, &chain,
 				    (uint32_t)sizeof(chain)) !=
@@ -311,8 +321,6 @@ static void lws_openhitls_collect_peer_kids(struct lws *wsi,
 	if (!list || BSL_LIST_EMPTY(list)) {
 		return;
 	}
-
-	wsi->io->tls.kid_chain.count = 0;
 
 	for (node = list->first;
 	     node &&
@@ -327,11 +335,6 @@ static void lws_openhitls_collect_peer_kids(struct lws *wsi,
 		if (!cert) {
 			continue;
 		}
-
-		memset(&wsi->io->tls.kid_chain.skid[idx], 0,
-		       sizeof(wsi->io->tls.kid_chain.skid[idx]));
-		memset(&wsi->io->tls.kid_chain.akid[idx], 0,
-		       sizeof(wsi->io->tls.kid_chain.akid[idx]));
 
 		if (HITLS_X509_CertCtrl(cert, HITLS_X509_EXT_GET_SKI, &ski,
 					sizeof(ski)) == HITLS_SUCCESS) {
@@ -409,9 +412,16 @@ static int32_t OpenHiTLS_client_verify_callback(int32_t verify_code,
 					HITLS_X509_STORECTX_GET_ERROR, &vr,
 					sizeof(int32_t));
 		if (vr != HITLS_X509_V_OK) {
-			/* openHiTLS uses ROOT_CERT_NOT_FOUND for self-signed
-			 * certs */
-			if (vr == HITLS_X509_ERR_ROOT_CERT_NOT_FOUND &&
+			/*
+			 * openHiTLS uses SELF_*_IN_CHAIN for self-signed
+			 * certs.  A leaf issued by a private
+			 * CA the client doesn't hold comes up as
+			 * ISSUE_CERT_NOT_FOUND_LOCALLY; ALLOW_SELFSIGNED has
+			 * always let that through on this backend, keep it
+			 */
+			if ((vr == HITLS_X509_ERR_VFY_SELF_SIGNED_CERT_IN_CHAIN ||
+			     vr == HITLS_X509_ERR_VFY_SELF_ISSUED_CERT_IN_CHAIN ||
+			     vr == HITLS_X509_ERR_VFY_ISSUE_CERT_NOT_FOUND_LOCALLY) &&
 			    wsi->use_ssl & LCCSCF_ALLOW_SELFSIGNED) {
 				lwsl_notice("accepting self-signed "
 					    "certificate (verify_callback)\n");
@@ -421,7 +431,10 @@ static int32_t OpenHiTLS_client_verify_callback(int32_t verify_code,
 			} else if ((vr == HITLS_X509_ERR_VFY_INVALID_CA ||
 				    vr == HITLS_X509_ERR_VFY_INTERCA_INVALID_BCONS ||
 				    vr == HITLS_X509_ERR_ISSUE_CERT_NOT_FOUND ||
-				    vr == HITLS_X509_ERR_ROOT_CERT_NOT_FOUND) &&
+				    vr == HITLS_X509_ERR_VFY_SELF_SIGNED_CERT_IN_CHAIN ||
+				    vr == HITLS_X509_ERR_VFY_SELF_ISSUED_CERT_IN_CHAIN ||
+				    vr == HITLS_X509_ERR_VFY_ISSUE_CERT_NOT_FOUND_LOCALLY ||
+				    vr == HITLS_X509_ERR_VFY_UNABLE_TO_VERIFY_LEAF_SIGNATURE) &&
 				   wsi->use_ssl & LCCSCF_ALLOW_INSECURE) {
 				lwsl_notice(
 				    "accepting non-trusted certificate\n");
@@ -456,10 +469,15 @@ static int32_t OpenHiTLS_client_verify_callback(int32_t verify_code,
 	}
 
 #if defined(LWS_WITH_TLS_JIT_TRUST)
-	if (vr == HITLS_X509_ERR_ISSUE_CERT_NOT_FOUND) {
-		if (!wsi->io->tls.kid_chain.count) {
-			lws_openhitls_collect_peer_kids(wsi, store_ctx);
-		}
+	/*
+	 * An issuer missing from the trust store, OpenSSL's
+	 * UNABLE_TO_GET_ISSUER_CERT_LOCALLY, is NOT_FOUND_LOCALLY on openHiTLS.
+	 * Plain ISSUE_CERT_NOT_FOUND is a trusted cert whose own issuer is
+	 * missing, which OpenSSL reports the same way, so take both
+	 */
+	if (vr == HITLS_X509_ERR_VFY_ISSUE_CERT_NOT_FOUND_LOCALLY ||
+	    vr == HITLS_X509_ERR_ISSUE_CERT_NOT_FOUND) {
+		lws_openhitls_collect_peer_kids(wsi, store_ctx);
 		if (wsi->io->tls.kid_chain.count) {
 			(void)lws_tls_jit_trust_sort_kids(wsi,
 							  &wsi->io->tls.kid_chain);
@@ -577,20 +595,6 @@ int lws_ssl_client_bio_create(struct lws *wsi)
 
 	HITLS_SetVerifyCb(ssl, OpenHiTLS_client_verify_callback);
 
-	/*
-	 * openHiTLS may abort the handshake with
-	 * HITLS_CERT_ERR_VERIFY_CERT_CHAIN before the verify callback is
-	 * ever called (e.g. when the server cert chain cannot be built to a
-	 * trusted root).  Set VerifyNoneSupport so the handshake is allowed
-	 * to complete; the verify result is still recorded and checked
-	 * afterwards in lws_tls_client_confirm_peer_cert() against the
-	 * per-connection LCCSCF_ALLOW_SELFSIGNED / LCCSCF_ALLOW_INSECURE
-	 * policy flags.
-	 */
-	if (wsi->use_ssl &
-	    (LCCSCF_ALLOW_INSECURE | LCCSCF_ALLOW_SELFSIGNED)) {
-		HITLS_SetVerifyNoneSupport(ssl, true);
-	}
 	HITLS_SetModeSupport(ssl, HITLS_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
 	/* use server name indication (SNI), if supported... RFC 6066 3 does
